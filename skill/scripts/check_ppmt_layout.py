@@ -1,4 +1,4 @@
-"""校验 PPMT 1.0 模板的固定页位与复用格式。
+"""校验人形机器人方案模板的固定页位与复用格式。
 
 模板默认取技能自带 assets/，未打包的仓库内运行时回落 templates/；
 页位缺失时给出可读错误而不是抛出异常，校验项数量与结论一并打印。
@@ -11,20 +11,99 @@ import sys
 from pptx import Presentation
 from pptx.enum.dml import MSO_COLOR_TYPE, MSO_FILL
 from pptx.enum.shapes import MSO_SHAPE_TYPE
+from pptx.oxml.ns import qn
 
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
-TEMPLATE_NAME = '人形机器人方案_PPT模板_V1.0.0.pptx'
-# 打包后取 assets/，仓库内直接运行回落 templates/
-_CANDIDATES = [SKILL_ROOT / 'assets' / TEMPLATE_NAME, SKILL_ROOT.parent / 'templates' / TEMPLATE_NAME]
+TEMPLATE_NAME = '人形机器人方案_PPT模板_浅色简洁科技风_V1.1.0.pptx'
+LEGACY_TEMPLATE_NAME = '人形机器人方案_PPT模板_V1.0.0.pptx'
+_CANDIDATES = [
+    SKILL_ROOT / 'assets' / TEMPLATE_NAME,
+    SKILL_ROOT.parent / 'templates' / TEMPLATE_NAME,
+    SKILL_ROOT / 'assets' / LEGACY_TEMPLATE_NAME,
+    SKILL_ROOT.parent / 'templates' / LEGACY_TEMPLATE_NAME,
+]
 DEFAULT_TEMPLATE = next((p for p in _CANDIDATES if p.exists()), _CANDIDATES[0])
 
 PRODUCT_TITLE = '机器人本体选型与规格'
 ROLES = ('人工保留', '机器人执行', '系统或设备')
+FONT_LATIN = 'Arial'
+FONT_EA = '微软雅黑'
+ROLE_LABELS = {'机器人执行': '1677C8', '系统或设备': '475F7A', '人工保留': '9A5B00'}
+
+
+def all_shapes(shapes):
+    """递归遍历组合形状。"""
+    for shape in shapes:
+        yield shape
+        if hasattr(shape, 'shapes'):
+            yield from all_shapes(shape.shapes)
+
+
+def template_text_colors(deck):
+    colors = {}
+    for index, slide in enumerate(deck.slides):
+        for shape in all_shapes(slide.shapes):
+            if not shape.has_text_frame:
+                continue
+            for paragraph in shape.text_frame.paragraphs:
+                for run in paragraph.runs:
+                    rpr = run._r.find(qn('a:rPr'))
+                    fill = rpr.find(qn('a:solidFill')) if rpr is not None else None
+                    color = fill.find(qn('a:srgbClr')) if fill is not None else None
+                    if color is not None:
+                        colors[(index, shape.shape_id)] = color.get('val')
+                        break
+                if (index, shape.shape_id) in colors:
+                    break
+    return colors
+
+
+def font_issues(deck, source=None):
+    issues = []
+    tpl_colors = template_text_colors(source) if source is not None else {}
+    for number, slide in enumerate(deck.slides, 1):
+        for shape in all_shapes(slide.shapes):
+            frames = [shape.text_frame] if shape.has_text_frame else []
+            if getattr(shape, 'has_table', False) and shape.has_table:
+                frames += [cell.text_frame for row in shape.table.rows for cell in row.cells]
+            for frame in frames:
+                for paragraph in frame.paragraphs:
+                    for run in paragraph.runs:
+                        rpr = run._r.find(qn('a:rPr'))
+                        if rpr is None:
+                            issues.append((number, shape.shape_id, '文字片段缺少格式', run.text[:12]))
+                            continue
+                        latin = rpr.find(qn('a:latin'))
+                        ea = rpr.find(qn('a:ea'))
+                        cs = rpr.find(qn('a:cs'))
+                        faces = tuple(el.get('typeface') if el is not None else None
+                                      for el in (latin, ea, cs))
+                        if faces != (FONT_LATIN, FONT_EA, FONT_EA):
+                            issues.append((number, shape.shape_id, f'字体 {faces}', run.text[:12]))
+                        want = tpl_colors.get((number - 1, shape.shape_id))
+                        if want and want.upper() != '000000':
+                            fill = rpr.find(qn('a:solidFill'))
+                            color = fill.find(qn('a:srgbClr')) if fill is not None else None
+                            if color is None:
+                                issues.append((number, shape.shape_id,
+                                               f'文字色丢失（模板为 {want}）', run.text[:12]))
+            text = shape.text_frame.text.strip() if shape.has_text_frame else ''
+            if text in ROLE_LABELS:
+                run = next((run for paragraph in shape.text_frame.paragraphs
+                            for run in paragraph.runs), None)
+                fill = run._r.find(qn('a:rPr')).find(qn('a:solidFill')) if run is not None else None
+                color = fill.find(qn('a:srgbClr')) if fill is not None else None
+                if color is None or color.get('val') != ROLE_LABELS[text]:
+                    issues.append((number, shape.shape_id,
+                                   f'角色标签「{text}」文字色应为 {ROLE_LABELS[text]}',
+                                   shape.text_frame.text[:12]))
+    return issues
 
 
 def text_shapes(slide):
-    return [shape for shape in slide.shapes if shape.has_text_frame and shape.text.strip()]
+    return [shape for shape in all_shapes(slide.shapes)
+            if shape.has_text_frame and shape.text.strip()]
 
 
 def named_slide(deck, title):
@@ -56,7 +135,8 @@ def fill_color(shape):
 def bom_structure(deck):
     tables = [shape.table for slide in deck.slides
               if '本项目配置与报价参考' in {shape.text for shape in text_shapes(slide)}
-              for shape in slide.shapes if shape.has_table]
+              for shape in all_shapes(slide.shapes)
+              if getattr(shape, 'has_table', False) and shape.has_table]
     return [
         ([cell.text for cell in table.rows[0].cells], [
             (row.cells[0].text, row.cells[1].text, row.cells[5 if table_index == 0 else 3].text)
@@ -64,6 +144,51 @@ def bom_structure(deck):
         ])
         for table_index, table in enumerate(tables)
     ]
+
+
+def table_size_profiles(deck):
+    profiles = []
+    for number, slide in enumerate(deck.slides, 1):
+        for shape in all_shapes(slide.shapes):
+            if not (getattr(shape, 'has_table', False) and shape.has_table):
+                continue
+
+            def sizes(row):
+                found = set()
+                for cell in row.cells:
+                    for paragraph in cell.text_frame.paragraphs:
+                        for run in paragraph.runs:
+                            rpr = run._r.find(qn('a:rPr'))
+                            size = rpr.get('sz') if rpr is not None else None
+                            if size:
+                                found.add(round(int(size) / 100, 1))
+                return found
+
+            rows = list(shape.table.rows)
+            if rows:
+                profiles.append((number, shape.shape_id, shape.name[:12],
+                                 sizes(rows[0]),
+                                 set().union(*(sizes(row) for row in rows[1:])) if len(rows) > 1 else set()))
+    return profiles
+
+
+def table_size_issues(deck, source=None):
+    issues = []
+    profiles = table_size_profiles(deck)
+    source_profiles = table_size_profiles(source) if source is not None else []
+    for index, (number, shape_id, name, header, body) in enumerate(profiles):
+        if index < len(source_profiles):
+            ref_header, ref_body = source_profiles[index][3], source_profiles[index][4]
+            if header != ref_header:
+                issues.append((number, shape_id, f'表头字号档位偏离模板 {sorted(header)} / {sorted(ref_header)}', name))
+            if body != ref_body:
+                issues.append((number, shape_id, f'正文格字号档位偏离模板 {sorted(body)} / {sorted(ref_body)}', name))
+        else:
+            if len(header) > 1:
+                issues.append((number, shape_id, f'表头字号不统一 {sorted(header)}', name))
+            if len(body) > 1:
+                issues.append((number, shape_id, f'正文格字号不统一 {sorted(body)}', name))
+    return issues
 
 
 def check(template, output, cover, product_subtitle, template_timeline, template_scenes, standard_bom):
@@ -75,27 +200,42 @@ def check(template, output, cover, product_subtitle, template_timeline, template
     if cover not in cover_texts:
         errors.append(f'封面未逐字采用「{cover}」。当前封面文本：{" / ".join(sorted(cover_texts))[:120]}')
 
+    checks.append('字体与文字色')
+    issues = font_issues(deck, source)
+    for item in issues[:8]:
+        errors.append(f'P{item[0]:02d} shape {item[1]}：{item[2]}「{item[3]}」')
+
+    checks.append('表格字号')
+    for item in table_size_issues(deck, source)[:6]:
+        errors.append(f'P{item[0]:02d} shape {item[1]}：{item[2]}')
+
     manual, robot = named_slide(deck, '工人动作拆解'), named_slide(deck, '机器人等效作业方案')
     robot_source = named_slide(source, '机器人等效作业方案')
     if manual is None or robot is None or robot_source is None:
         errors.append('缺少「工人动作拆解」或「机器人等效作业方案」页。')
     else:
         checks.append('动作编号')
-        manual_actions = [shape.text for shape in text_shapes(manual) if re.match(r'^\d{2}\s+', shape.text)]
-        robot_actions = [shape.text for shape in text_shapes(robot) if re.match(r'^\d{2}\s+', shape.text)]
-        if not manual_actions or manual_actions != robot_actions:
+        manual_actions = [shape.text.strip() for shape in text_shapes(manual)
+                         if re.match(r'^\d{2}(?:\s+|$)', shape.text.strip())]
+        robot_actions = [shape.text.strip() for shape in text_shapes(robot)
+                        if re.match(r'^\d{2}(?:\s+|$)', shape.text.strip())]
+        manual_numbers = [text.split()[0] for text in manual_actions]
+        robot_numbers = [text.split()[0] for text in robot_actions]
+        if not manual_numbers or manual_numbers != robot_numbers:
             errors.append('工人动作和机器人等效动作的名称、编号或顺序不一致。')
 
         checks.append('角色标签')
-        styles = {shape.text: (fill_color(shape), rectangle(shape)[2:], run_size(shape))
-                  for shape in text_shapes(robot_source) if shape.text in ROLES}
-        role_fills = {style[0] for style in styles.values()}
-        role_labels = [shape for shape in text_shapes(robot)
-                       if shape.text in ROLES or fill_color(shape) in role_fills]
+        styles = [(shape.text, fill_color(shape), rectangle(shape)[2:], run_size(shape))
+                  for shape in text_shapes(robot_source) if shape.text in ROLES]
+        role_labels = [shape for shape in text_shapes(robot) if shape.text in ROLES]
         if not role_labels:
             errors.append('机器人等效作业页缺少模板角色标签。')
-        for shape in role_labels:
-            if (fill_color(shape), rectangle(shape)[2:], run_size(shape)) != styles.get(shape.text):
+        if len(role_labels) != len(styles):
+            errors.append(f'角色标签数量与模板不一致（输出 {len(role_labels)} / 模板 {len(styles)}）。')
+        for shape, style in zip(role_labels, styles):
+            expected = (style[0], style[1], style[2], style[3])
+            actual = (shape.text, fill_color(shape), rectangle(shape)[2:], run_size(shape))
+            if actual != expected:
                 errors.append(f'角色标签「{shape.text}」的文字或格式与模板不一致。')
 
     if template_timeline:
@@ -137,8 +277,10 @@ def check(template, output, cover, product_subtitle, template_timeline, template
 
     if template_scenes:
         checks.append('场景图原图')
-        source_images = [shape for shape in source_scenes.shapes if shape.shape_type == MSO_SHAPE_TYPE.PICTURE]
-        scene_images = [shape for shape in scenes.shapes if shape.shape_type == MSO_SHAPE_TYPE.PICTURE]
+        source_images = [shape for shape in all_shapes(source_scenes.shapes)
+                         if shape.shape_type == MSO_SHAPE_TYPE.PICTURE]
+        scene_images = [shape for shape in all_shapes(scenes.shapes)
+                        if shape.shape_type == MSO_SHAPE_TYPE.PICTURE]
         if [(rectangle(shape), shape.image.sha1) for shape in source_images] != [
             (rectangle(shape), shape.image.sha1) for shape in scene_images
         ]:
@@ -177,14 +319,14 @@ def main():
     try:
         errors, checks = check(args.template, args.output, args.cover, args.product_subtitle,
                                args.template_timeline, args.template_scenes, args.standard_bom)
-    except Exception as exc:  # 模板与页位不匹配时给出可读提示
+    except Exception as exc:
         parser.exit(2, f'校验无法完成：{type(exc).__name__}: {exc}\n'
                        '确认 --template 与 --output 是同一套模板生成的 PPTX，且文件可正常打开。\n')
 
     print('已检查：' + '、'.join(checks))
     if errors:
         parser.exit(1, '\n'.join(errors) + '\n')
-    print('PPMT 1.0 固定页位校验通过。')
+    print('人形机器人方案模板固定页位校验通过。')
 
 
 if __name__ == '__main__':
